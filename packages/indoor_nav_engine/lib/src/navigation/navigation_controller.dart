@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math' as math;
-import 'dart:math';
 import 'dart:ui' show Offset;
 
 import 'package:flutter/foundation.dart';
@@ -12,6 +11,9 @@ import '../motion/motion_service.dart';
 import '../logging/activity_logger.dart';
 import '../observations/beacon_observation_source.dart';
 import '../routing/pathfinding_service.dart';
+import '../positioning/route_constrained_position_service.dart';
+import '../positioning/route_position_fusion.dart';
+import '../positioning/route_progress_estimator.dart';
 import '../positioning/zone_snap_service.dart';
 
 enum NavigationStatus {
@@ -90,6 +92,11 @@ class NavigationController extends ChangeNotifier {
         _pathfinder = pathfinder ?? PathfindingService(),
         navigationConfig = navigationConfig ?? const IndoorNavConfig(),
         _observationSource = observationSource {
+    _routePositioning = RouteConstrainedPositionService(
+      blend: this.navigationConfig.routePositionBlend,
+      maximumCorrectionMeters:
+          this.navigationConfig.routePositionMaximumCorrectionMeters,
+    );
     _rssiSub = _observationSource.rssiStream.listen(_onRssiUpdate);
 
     _stepSub = motionService.stepDistances.listen(_onStep);
@@ -167,6 +174,25 @@ class NavigationController extends ChangeNotifier {
   double get _reachabilityToleranceMeters =>
       navigationConfig.reachabilityToleranceMeters;
 
+  double get _velocityBasedReachabilityAllowanceMeters {
+    final lastStepAt = _lastPdrStepAt;
+    if (lastStepAt == null ||
+        DateTime.now().difference(lastStepAt) >
+            navigationConfig.reachabilityVelocityMaxAge) {
+      return 0.0;
+    }
+
+    final lookaheadSeconds =
+        math.max(0, navigationConfig.reachabilityVelocityLookahead.inMicroseconds) /
+            Duration.microsecondsPerSecond;
+    final maximumExtraMeters =
+        math.max(0.0, navigationConfig.reachabilityVelocityMaxExtraMeters);
+    return math.min(
+      maximumExtraMeters,
+      _routeProgressEstimator.snapshot.velocityMps * lookaheadSeconds,
+    );
+  }
+
   /// Free-roam (no destination) candidate must win this many consecutive
   /// evaluations before replacing the current beacon — a single noisy
   /// ranking flip previously committed instantly with no hysteresis.
@@ -215,6 +241,15 @@ class NavigationController extends ChangeNotifier {
   /// Minimum average RSSI delta required before trusting a trend.
   double get _rssiTrendThresholdDb => navigationConfig.rssiTrendThresholdDb;
 
+  bool get _routeConstrainedPositioningEnabled =>
+      navigationConfig.routeConstrainedPositioningEnabled;
+
+  int get _routePositionMinimumVisibleBeacons =>
+      navigationConfig.routePositionMinimumVisibleBeacons;
+
+  bool get _freeRoamTriangulationFastFixEnabled =>
+      navigationConfig.freeRoamTriangulationFastFixEnabled;
+
   // ---------------------------------------------------------------------------
   // INITIAL FIX
   // ---------------------------------------------------------------------------
@@ -262,6 +297,25 @@ class NavigationController extends ChangeNotifier {
   double get _initialFixTimeoutTrendMinMarginDb =>
       navigationConfig.initialFixTimeoutTrendMinMarginDb;
 
+  double get _initialFixTrendDeltaDb => navigationConfig.initialFixTrendDeltaDb;
+
+  int get _initialFixTrendLookbackReadings =>
+      navigationConfig.initialFixTrendLookbackReadings;
+
+  double get _initialFixMinMarginForStreakDb =>
+      navigationConfig.initialFixMinMarginForStreakDb;
+
+  int get _initialFixStreakDecayOnLoss =>
+      navigationConfig.initialFixStreakDecayOnLoss;
+
+  double get _initialFixTrendAcceptMarginDb =>
+      navigationConfig.initialFixTrendAcceptMarginDb;
+
+  double get _initialFixTimeoutFallbackMarginDb =>
+      navigationConfig.initialFixTimeoutFallbackMarginDb;
+
+  double get _initialFixStickinessDb => navigationConfig.initialFixStickinessDb;
+
   // ---------------------------------------------------------------------------
   // SERVICES
   // ---------------------------------------------------------------------------
@@ -275,6 +329,12 @@ class NavigationController extends ChangeNotifier {
 
   /// Kept for API compatibility with the existing controller.
   final ZoneSnapService _zoneSnap;
+  late final RouteConstrainedPositionService _routePositioning;
+
+  final RoutePositionFusion _routePositionFusion = const RoutePositionFusion();
+
+  final RouteProgressEstimator _routeProgressEstimator =
+      RouteProgressEstimator();
 
   final PathfindingService _pathfinder;
 
@@ -317,6 +377,8 @@ class NavigationController extends ChangeNotifier {
   DateTime? _lastBeaconSwitchAt;
 
   int _rssiUpdateCount = 0;
+
+  int _navigationLogSequence = 0;
 
   Beacon? currentBeacon;
 
@@ -394,6 +456,7 @@ class NavigationController extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   final Map<String, List<double>> _initialFixRssiWindows = {};
+  final Map<String, DateTime> _initialFixLastSeenAt = {};
 
   DateTime? _initialFixStartedAt;
 
@@ -416,12 +479,26 @@ class NavigationController extends ChangeNotifier {
   /// Position the visual marker should move toward.
   Offset? _targetPosition;
 
+  /// Uncorrected route target produced by PDR for the current segment.
+  Offset? _pdrTargetPosition;
+
+  /// Latest bounded BLE correction for the current RSSI update.
+  Offset? _bleTargetPosition;
+
   /// Current rendered user position.
   Offset? liveUserPosition;
+
+  /// Last unconstrained EMA trilateration point, for Survey diagnostics.
+  Offset? rawTrilateratedPosition;
+
+  /// Last route-projected trilateration point, for Survey diagnostics.
+  Offset? routeConstrainedPosition;
 
   NavigationStatus status = NavigationStatus.idle;
 
   DateTime? _segmentBoundarySince;
+
+  DateTime? _lastPdrStepAt;
 
   // ---------------------------------------------------------------------------
   // PUBLIC GETTERS
@@ -458,6 +535,9 @@ class NavigationController extends ChangeNotifier {
     final streak = _initialFixLeaderStreaks[beacon.id] ?? 0;
     return (streak / _initialFixLeaderStreakForAccept).clamp(0.0, 1.0);
   }
+
+  RouteProgressEstimate get routeProgressEstimate =>
+      _routeProgressEstimator.snapshot;
 
   /// Route-derived heading.
   ///
@@ -554,6 +634,9 @@ class NavigationController extends ChangeNotifier {
     _log(
       'NAV## destination set → ${beacon.name}',
     );
+    _logActive(
+      'ROUTE_START destination=${beacon.name}',
+    );
 
     _recomputePath();
 
@@ -576,6 +659,9 @@ class NavigationController extends ChangeNotifier {
   }
 
   void clearDestination() {
+    _logActive(
+      'ROUTE_CLEAR destination=${destinationBeacon?.name ?? "none"}',
+    );
     _log(
       'NAV## route cleared '
       '(was: ${destinationBeacon?.name ?? "none"})',
@@ -584,6 +670,9 @@ class NavigationController extends ChangeNotifier {
     destinationBeacon = null;
 
     currentPath = [];
+    _routePositioning.reset();
+    rawTrilateratedPosition = null;
+    routeConstrainedPosition = null;
 
     currentDistanceMeters = null;
 
@@ -606,6 +695,18 @@ class NavigationController extends ChangeNotifier {
 
     final now = DateTime.now();
 
+    _log(
+      'RSSI_UPDATE start '
+      'update=$_rssiUpdateCount '
+      'current=${currentBeacon?.name ?? "none"} '
+      'destination=${destinationBeacon?.name ?? "none"} '
+      'status=$status '
+      'visible=${rssiByBleId.length} '
+      'metersSinceBeacon=${_metersSinceBeacon.toStringAsFixed(2)} '
+      'segmentProgress=${_segmentProgressMeters.toStringAsFixed(2)} '
+      'trend=$_nextBeaconTrend',
+    );
+
     // -----------------------------------------------------------------------
     // RSSI SMOOTHING / STATE UPDATE
     // -----------------------------------------------------------------------
@@ -614,12 +715,18 @@ class NavigationController extends ChangeNotifier {
     // Smooth the raw RSSI before using it for decisions.
     _updateRssiEma(rssiByBleId);
 
+    _updateRouteConstrainedPosition();
+
     _updateCurrentBeaconState(rssiByBleId);
 
     _updateBeaconCandidateStates(rssiByBleId);
 
     // Update trend of the immediate next route beacon.
     _updateNextBeaconTrend(rssiByBleId);
+
+    // In destination navigation, BLE may gently correct the visual progress
+    // between confirmed beacon transitions without changing the route anchor.
+    _updateBleRouteProgress(rssiByBleId);
 
     // -----------------------------------------------------------------------
     // CANDIDATE SELECTION
@@ -633,6 +740,20 @@ class NavigationController extends ChangeNotifier {
         'current=${currentBeacon?.name ?? "null"} '
         'candidate=${candidate?.name ?? "null"} '
         'next=${currentBeacon != null ? _pathBeaconAfter(currentBeacon!.id)?.name ?? "none" : "none"}');
+
+    if (destinationBeacon != null &&
+        (_rssiUpdateCount == 1 || _rssiUpdateCount % 10 == 0)) {
+      _logActive(
+        'HEARTBEAT update=$_rssiUpdateCount '
+        'current=${currentBeacon?.name ?? "none"} '
+        'candidate=${candidate?.name ?? "none"} '
+        'next=${currentBeacon != null ? _pathBeaconAfter(currentBeacon!.id)?.name ?? "none" : "none"} '
+        'metersSinceBeacon=${_metersSinceBeacon.toStringAsFixed(1)} '
+        'segmentProgress=${_segmentProgressMeters.toStringAsFixed(1)} '
+        'pending=${_pendingBeaconId ?? "none"}:$_pendingBeaconCount '
+        'trend=$_nextBeaconTrend',
+      );
+    }
 
     _log(
       'NAV## BEACONS candidate is '
@@ -938,6 +1059,10 @@ class NavigationController extends ChangeNotifier {
         currentBeacon != null && currentBeacon?.id == destinationBeacon?.id;
 
     if (arrived) {
+      _logActive(
+        'ARRIVED_LOCK beacon=${currentBeacon!.name} '
+        'destination=${destinationBeacon!.name}',
+      );
       // Once destination is reached, don't let a neighbouring beacon
       // pull the navigation state away from the destination.
       if (candidate != null && candidate.id != currentBeacon?.id) {
@@ -979,6 +1104,13 @@ class NavigationController extends ChangeNotifier {
     if (candidate.id == currentBeacon?.id) {
       _clearPendingBeaconCandidate();
 
+      _logActive(
+        'SWITCH_REJECTED current=${currentBeacon?.name ?? "none"} '
+        'candidate=${candidate.name} '
+        'metersSinceBeacon=${_metersSinceBeacon.toStringAsFixed(1)} '
+        'trend=$_nextBeaconTrend',
+      );
+
       return;
     }
 
@@ -992,8 +1124,7 @@ class NavigationController extends ChangeNotifier {
       'meters=${_metersSinceBeacon.toStringAsFixed(2)} '
       'trend=$_nextBeaconTrend '
       'candidateRSSI='
-      '${(_smoothedRssi(candidate.id) ?? _rssiForBeacon(candidate, rssiByBleId))}'
-      '?.toStringAsFixed(1) ?? "none"}',
+      '${(_smoothedRssi(candidate.id) ?? _rssiForBeacon(candidate, rssiByBleId))?.toStringAsFixed(1) ?? "none"}',
     );
 
     final shouldSwitch = _shouldSwitchBeacon(
@@ -1032,6 +1163,10 @@ class NavigationController extends ChangeNotifier {
     _log(
       'NAV### SWITCH VALIDATION PASSED '
       '${currentBeacon?.name ?? "none"} → ${candidate.name}',
+    );
+    _logActive(
+      'SWITCH_VALIDATED ${currentBeacon?.name ?? "none"} → ${candidate.name} '
+      'pending=$_pendingBeaconId count=$_pendingBeaconCount',
     );
 
     // -----------------------------------------------------------------------
@@ -1213,6 +1348,11 @@ class NavigationController extends ChangeNotifier {
         'age=${committedPendingAge.inMilliseconds}ms '
         'cooldown=$inCooldown',
       );
+      _logActive(
+        'BEACON_COMMIT ${previousBeacon?.name ?? "none"} → ${candidate.name} '
+        'count=$committedPendingCount age=${committedPendingAge.inMilliseconds}ms '
+        'metersSinceBeacon=${_metersSinceBeacon.toStringAsFixed(1)}',
+      );
 
       currentBeacon = candidate;
 
@@ -1274,6 +1414,11 @@ class NavigationController extends ChangeNotifier {
         'NAV## beacon confirmed → '
         '${candidate.name}',
       );
+      if (status == NavigationStatus.arrived) {
+        _logActive(
+          'ARRIVED destination=${candidate.name}',
+        );
+      }
 
       notifyListeners();
 
@@ -1295,6 +1440,132 @@ class NavigationController extends ChangeNotifier {
         'trend=$_nextBeaconTrend',
       );
     }
+  }
+
+  void _updateRouteConstrainedPosition() {
+    if (!_routeConstrainedPositioningEnabled || currentPath.length < 2) {
+      _log(
+        'TRIANGULATION skip '
+        'enabled=$_routeConstrainedPositioningEnabled '
+        'pathLength=${currentPath.length}',
+      );
+      _logActive(
+        'TRIANGULATION skip '
+        'enabled=$_routeConstrainedPositioningEnabled '
+        'pathLength=${currentPath.length}',
+      );
+      return;
+    }
+
+    final visibleKnownBeacons = _rssiEma.entries
+        .where((entry) => storeMap.beaconByBleId(entry.key) != null)
+        .length;
+    if (visibleKnownBeacons < _routePositionMinimumVisibleBeacons) {
+      _log(
+        'TRIANGULATION skip '
+        'knownVisible=$visibleKnownBeacons '
+        'required=$_routePositionMinimumVisibleBeacons',
+      );
+      _logActive(
+        'TRIANGULATION skip '
+        'knownVisible=$visibleKnownBeacons '
+        'required=$_routePositionMinimumVisibleBeacons',
+      );
+      return;
+    }
+
+    final estimate = _zoneSnap.estimatePositionDetailed(_rssiEma, storeMap);
+    if (estimate == null) {
+      _log('TRIANGULATION skip reason=no estimate');
+      _logActive('TRIANGULATION_SKIP reason=no_estimate');
+      return;
+    }
+
+    // A solved 3+ beacon estimate is useful visual evidence. A two-beacon
+    // centroid has an unresolved side-to-side ambiguity, so it may only make
+    // a small correction. A rejected solve is too inconsistent to use.
+    final correctionTrust = switch (estimate.method) {
+      PositionMethod.solved when estimate.contributors >= 3 => 1.0,
+      PositionMethod.weightedCentroid when estimate.contributors == 2 => 0.15,
+      _ => 0.0,
+    };
+    _log(
+      'TRIANGULATION estimate '
+      'method=${estimate.method} '
+      'contributors=${estimate.contributors} '
+      'residual=${estimate.residualRmsMeters?.toStringAsFixed(2) ?? "none"} '
+      'trust=${correctionTrust.toStringAsFixed(2)} '
+      'position=${estimate.position}',
+    );
+    _logActive(
+      'TRIANGULATION_ESTIMATE method=${estimate.method} '
+      'contributors=${estimate.contributors} '
+      'residual=${estimate.residualRmsMeters?.toStringAsFixed(2) ?? "none"} '
+      'trust=${correctionTrust.toStringAsFixed(2)}',
+    );
+    if (correctionTrust == 0.0) {
+      _log('TRIANGULATION skip reason=estimate not trusted');
+      _logActive('TRIANGULATION_SKIP reason=estimate_not_trusted');
+      return;
+    }
+    _routeProgressEstimator.updateTriangulation(
+      confidence: correctionTrust,
+    );
+
+    final constrained = _routePositioning.update(
+      rawPosition: estimate.position,
+      route: currentPath,
+      storeMap: storeMap,
+      blend: navigationConfig.routePositionBlend * correctionTrust,
+    );
+    if (constrained == null) {
+      _log('TRIANGULATION skip reason=route projection failed');
+      _logActive('TRIANGULATION_SKIP reason=route_projection_failed');
+      return;
+    }
+
+    rawTrilateratedPosition = estimate.position;
+    routeConstrainedPosition = constrained;
+
+    final pdrTarget = _pdrTargetPosition ?? _targetPosition;
+    if (pdrTarget == null) {
+      _targetPosition = constrained;
+      liveUserPosition ??= constrained;
+      _log(
+        'TRIANGULATION applied as initial target '
+        'constrained=$constrained',
+      );
+      notifyListeners();
+      return;
+    }
+
+    final maximumCorrectionUnits =
+        navigationConfig.routePositionMaximumCorrectionMeters /
+            storeMap.metersPerUnit;
+    // Triangulation is a bounded correction to the PDR baseline, never a
+    // replacement for route progress or a beacon transition.
+    _targetPosition = _routePositionFusion.fuse(
+      pdrTarget: pdrTarget,
+      bleTarget: _bleTargetPosition,
+      bleBlend: 0.20,
+      triangulatedTarget: constrained,
+      triangulationBlend: navigationConfig.routePositionBlend * correctionTrust,
+      maximumCorrectionMapUnits: maximumCorrectionUnits,
+    );
+    _log(
+      'TRIANGULATION correction applied '
+      'pdrTarget=$pdrTarget '
+      'constrained=$constrained '
+      'target=$_targetPosition '
+      'maxCorrectionMeters=${navigationConfig.routePositionMaximumCorrectionMeters.toStringAsFixed(2)}',
+    );
+    _logActive(
+      'TRIANGULATION_APPLIED '
+      'target=$_targetPosition '
+      'blend=${navigationConfig.routePositionBlend.toStringAsFixed(2)} '
+      'maxCorrectionMeters=${navigationConfig.routePositionMaximumCorrectionMeters.toStringAsFixed(2)}',
+    );
+    notifyListeners();
   }
 //   void _onRssiUpdate(
 //     Map<String, double> rssiByBleId,
@@ -1696,6 +1967,13 @@ class NavigationController extends ChangeNotifier {
     // Track latest raw RSSI for ML inference
     _lastRssiByBeaconId = rssiByBleId;
 
+    // A missing advertisement must not keep contributing its last EMA value.
+    // Otherwise a beacon that has left the scan remains artificially strong
+    // and can block the next route beacon indefinitely.
+    _rssiEma.removeWhere(
+      (bleId, _) => !rssiByBleId.containsKey(bleId),
+    );
+
     for (final entry in rssiByBleId.entries) {
       final previous = _rssiEma[entry.key];
 
@@ -1743,6 +2021,79 @@ class NavigationController extends ChangeNotifier {
     }
 
     return null;
+  }
+
+  void _updateBleRouteProgress(
+    Map<String, double> rssiByBleId,
+  ) {
+    if (destinationBeacon == null) return;
+
+    if (destinationBeacon == null || currentBeacon == null) {
+      return;
+    }
+
+    final next = _pathBeaconAfter(currentBeacon!.id);
+    if (next == null) {
+      return;
+    }
+
+    final currentRssi = _smoothedRssi(currentBeacon!.id) ??
+        _rssiForBeacon(currentBeacon, rssiByBleId);
+    final nextRssi =
+        _smoothedRssi(next.id) ?? _rssiForBeacon(next, rssiByBleId);
+
+    if (currentRssi == null || nextRssi == null) {
+      return;
+    }
+
+    final segment = _segmentLengthMeters(currentBeacon!, next.position);
+    if (segment <= 0.0) {
+      return;
+    }
+
+    // RSSI is negative dBm, so use a bounded logistic mapping instead of a
+    // raw ratio. Equal signals map to 50%; a stronger next beacon moves the
+    // estimate toward the segment end without allowing a BLE jump.
+    final deltaDb = nextRssi - currentRssi;
+    final bleFraction = 1.0 / (1.0 + math.exp(-deltaDb / 8.0));
+    final pdrFraction = (_segmentProgressMeters / segment).clamp(0.0, 1.0);
+    const bleBlend = 0.20;
+    _routeProgressEstimator.updateBle(
+      progressMeters: bleFraction * segment,
+      segmentLengthMeters: segment,
+      confidence: (deltaDb.abs() / 12.0).clamp(0.0, 1.0),
+    );
+    final blendedFraction =
+        (pdrFraction + ((bleFraction - pdrFraction) * bleBlend))
+            .clamp(0.0, 1.0);
+
+    _bleTargetPosition = _pointAlongCurrentEdge(
+      currentBeacon!,
+      next.position,
+      blendedFraction,
+    );
+
+    final pdrTarget = _pdrTargetPosition ??
+        _pointAlongCurrentEdge(
+          currentBeacon!,
+          next.position,
+          pdrFraction,
+        );
+    _targetPosition = _routePositionFusion.fuse(
+      pdrTarget: pdrTarget,
+      bleTarget: _bleTargetPosition,
+      bleBlend: bleBlend,
+    );
+
+    _logActive(
+      'BLE_PROGRESS ${currentBeacon!.name} -> ${next.name} '
+      'currentRssi=${currentRssi.toStringAsFixed(1)} '
+      'nextRssi=${nextRssi.toStringAsFixed(1)} '
+      'bleRatio=${(bleFraction * 100).toStringAsFixed(1)}% '
+      'pdrRatio=${(pdrFraction * 100).toStringAsFixed(1)}% '
+      'blendedRatio=${(blendedFraction * 100).toStringAsFixed(1)}% '
+      'blend=${(bleBlend * 100).toStringAsFixed(0)}%',
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -2174,29 +2525,22 @@ class NavigationController extends ChangeNotifier {
       }
     }
 
-    if (history == null || history.length < 4) {
+    if (history == null || history.length <= _initialFixTrendLookbackReadings) {
       return _InitialFixTrend.unknown;
     }
 
     // Compare the latest RSSI against a few readings earlier.
-    const lookback = 2;
-
-    if (history.length <= lookback) {
-      return _InitialFixTrend.unknown;
-    }
-
     final latest = history.last;
-    final previous = history[history.length - 1 - lookback];
+    final previous =
+        history[history.length - 1 - _initialFixTrendLookbackReadings];
 
     final delta = latest - previous;
 
-    const trendThresholdDb = 0.8;
-
-    if (delta >= trendThresholdDb) {
+    if (delta >= _initialFixTrendDeltaDb) {
       return _InitialFixTrend.strengthening;
     }
 
-    if (delta <= -trendThresholdDb) {
+    if (delta <= -_initialFixTrendDeltaDb) {
       return _InitialFixTrend.weakening;
     }
 
@@ -2207,7 +2551,38 @@ class NavigationController extends ChangeNotifier {
     Map<String, double> rssiByBleId,
     Set<String>? eligibleBeaconIds,
   ) {
-    _initialFixStartedAt ??= DateTime.now();
+    final now = DateTime.now();
+    _initialFixStartedAt ??= now;
+
+    final staleWindowIds = _initialFixRssiWindows.keys.where((beaconId) {
+      final lastSeenAt = _initialFixLastSeenAt[beaconId];
+      return lastSeenAt == null ||
+          now.difference(lastSeenAt) > navigationConfig.staleBeaconTimeout;
+    }).toList();
+    for (final beaconId in staleWindowIds) {
+      _initialFixRssiWindows.remove(beaconId);
+      _initialFixLastSeenAt.remove(beaconId);
+      _initialFixLeaderStreaks.remove(beaconId);
+    }
+    if (staleWindowIds.isNotEmpty) {
+      _log(
+        'NAV## initial fix expired stale RSSI windows '
+        'beacons=${staleWindowIds.map((id) => storeMap.beaconById(id)?.name ?? id).join(",")}',
+      );
+    }
+
+    final canUseFreeRoamTriangulation =
+        _freeRoamTriangulationFastFixEnabled && destinationBeacon == null;
+
+    if (!canUseFreeRoamTriangulation) {
+      final reason = !_freeRoamTriangulationFastFixEnabled
+          ? 'disabled'
+          : 'destination_selected';
+      _log(
+        'NAV## FREE_ROAM_INITIAL_TRIANGULATION NOT_ENTERED '
+        'update=$_rssiUpdateCount reason=$reason',
+      );
+    }
 
     // ------------------------------------------------------------
     // 1. Collect RSSI samples for visible / eligible beacons
@@ -2232,6 +2607,7 @@ class NavigationController extends ChangeNotifier {
       final value = _smoothedRssi(beacon.id) ?? entry.value;
 
       window.add(value);
+      _initialFixLastSeenAt[beacon.id] = now;
 
       if (window.length > _initialFixWindowSize) {
         window.removeAt(0);
@@ -2245,6 +2621,9 @@ class NavigationController extends ChangeNotifier {
     // just to confirm what is already obvious — that's what caused
     // detection to "dangle" even when standing at the beacon.
     // ------------------------------------------------------------
+
+    Beacon? strongestStableBeacon;
+    double? strongestStableAverage;
 
     for (final entry in _initialFixRssiWindows.entries) {
       if (eligibleBeaconIds != null && !eligibleBeaconIds.contains(entry.key)) {
@@ -2265,16 +2644,12 @@ class NavigationController extends ChangeNotifier {
         final variance = _getSignalVariability(entry.value);
 
         if (variance < _initialFixStrongVarianceThresholdDb) {
-          // Signal is strong AND stable → accept immediately
-          _log(
-            'NAV## initial fix FAST ACCEPT (stable) — '
-            '${beacon?.name ?? entry.key} '
-            'avg=${avg.toStringAsFixed(1)}dB '
-            'variance=${variance.toStringAsFixed(2)}dB ✓ '
-            '(both strong and stable)',
-          );
-
-          return beacon;
+          if (beacon != null &&
+              (strongestStableAverage == null ||
+                  avg > strongestStableAverage)) {
+            strongestStableBeacon = beacon;
+            strongestStableAverage = avg;
+          }
         } else {
           // Signal is strong but erratic → defer decision
           // Let other gates (margin, trend, timeout) make the call
@@ -2287,6 +2662,24 @@ class NavigationController extends ChangeNotifier {
           );
         }
       }
+    }
+
+    if (strongestStableBeacon != null) {
+      final strongestAverage = strongestStableAverage!;
+      if (canUseFreeRoamTriangulation) {
+        _log(
+          'NAV## FREE_ROAM_INITIAL_TRIANGULATION NOT_ENTERED '
+          'update=$_rssiUpdateCount reason=strong_rssi_fast_accept '
+          'candidate=${strongestStableBeacon.name}',
+        );
+      }
+      _log(
+        'NAV## initial fix FAST ACCEPT (stable) — '
+        '${strongestStableBeacon.name} '
+        'avg=${strongestAverage.toStringAsFixed(1)}dB '
+        '(strongest strong-and-stable signal)',
+      );
+      return strongestStableBeacon;
     }
 
     // ------------------------------------------------------------
@@ -2310,7 +2703,107 @@ class NavigationController extends ChangeNotifier {
       },
     );
 
+    if (canUseFreeRoamTriangulation) {
+      final triangulationRssi = <String, double>{};
+      final triangulationRssiByBeaconId = <String, double>{};
+      final currentRssi = _rssiEma.isEmpty ? rssiByBleId : _rssiEma;
+      for (final entry in currentRssi.entries) {
+        final beacon = storeMap.beaconByBleId(entry.key);
+        if (beacon == null ||
+            (eligibleBeaconIds != null &&
+                !eligibleBeaconIds.contains(beacon.id))) {
+          continue;
+        }
+        triangulationRssi[entry.key] = entry.value;
+        triangulationRssiByBeaconId[beacon.id] = entry.value;
+      }
+
+      _log(
+        'NAV## FREE_ROAM_INITIAL_TRIANGULATION ENTER '
+        'update=$_rssiUpdateCount knownVisible=${triangulationRssi.length} '
+        'eligible=${eligibleBeaconIds?.length ?? "all"}',
+      );
+      final estimate =
+          _zoneSnap.estimatePositionDetailed(triangulationRssi, storeMap);
+      final residual = estimate?.residualRmsMeters;
+      final estimateIsUsable = estimate != null &&
+          estimate.method == PositionMethod.solved &&
+          estimate.contributors >= 3 &&
+          residual != null &&
+          residual <= 1.5;
+      final estimateReason = estimate == null
+          ? 'no_estimate'
+          : estimate.method != PositionMethod.solved
+              ? 'method_${estimate.method.name}'
+              : estimate.contributors < 3
+                  ? 'contributors_below_3'
+                  : residual == null
+                      ? 'residual_missing'
+                      : residual > 1.5
+                          ? 'residual_above_1_5m'
+                          : 'quality_pass';
+      _log(
+        'NAV## FREE_ROAM_INITIAL_TRIANGULATION RESULT '
+        'update=$_rssiUpdateCount outcome=${estimateIsUsable ? "QUALITY_PASS" : "REJECTED"} '
+        'reason=$estimateReason '
+        'method=${estimate?.method.name ?? "none"} '
+        'contributors=${estimate?.contributors ?? 0} '
+        'residual=${residual?.toStringAsFixed(2) ?? "none"}',
+      );
+      if (estimateIsUsable && estimate != null) {
+        Beacon? nearestBeacon;
+        var nearestDistanceMeters = double.infinity;
+        for (final beacon in storeMap.beacons) {
+          if (eligibleBeaconIds != null &&
+              !eligibleBeaconIds.contains(beacon.id)) {
+            continue;
+          }
+          final distanceMeters =
+              (estimate.position - beacon.position).distance *
+                  storeMap.metersPerUnit;
+          if (distanceMeters < nearestDistanceMeters) {
+            nearestBeacon = beacon;
+            nearestDistanceMeters = distanceMeters;
+          }
+        }
+
+        final nearestRssi = nearestBeacon == null
+            ? null
+            : triangulationRssiByBeaconId[nearestBeacon.id];
+        final strongestRssi = triangulationRssiByBeaconId.values.isEmpty
+            ? null
+            : triangulationRssiByBeaconId.values.reduce(math.max);
+        if (nearestBeacon != null &&
+            nearestRssi != null &&
+            strongestRssi != null &&
+            nearestDistanceMeters <= 4.0 &&
+            strongestRssi - nearestRssi <= 2.0) {
+          _log(
+            'NAV## FREE_ROAM_INITIAL_TRIANGULATION ACCEPT '
+            'update=$_rssiUpdateCount '
+            '${nearestBeacon.name} '
+            'distance=${nearestDistanceMeters.toStringAsFixed(1)}m '
+            'contributors=${estimate.contributors} '
+            'residual=${residual.toStringAsFixed(2)}m',
+          );
+          return nearestBeacon;
+        } else {
+          _log(
+            'NAV## FREE_ROAM_INITIAL_TRIANGULATION REJECT '
+            'update=$_rssiUpdateCount reason=nearest_beacon_gate '
+            'candidate=${nearestBeacon?.name ?? "none"} '
+            'nearestRssi=${nearestRssi?.toStringAsFixed(1) ?? "none"} '
+            'strongestRssi=${strongestRssi?.toStringAsFixed(1) ?? "none"} '
+            'distance=${nearestDistanceMeters.toStringAsFixed(1)}m '
+            'contributors=${estimate.contributors} '
+            'residual=${residual.toStringAsFixed(2)}m',
+          );
+        }
+      }
+    }
+
     if (averages.isEmpty) {
+      _initialFixLeaderStreaks.clear();
       return null;
     }
 
@@ -2330,8 +2823,6 @@ class NavigationController extends ChangeNotifier {
     /// Only apply stickiness during the very first fix phase. Once a beacon
     /// is accepted and we start navigating, regular beacon-switch logic takes
     /// over and can transition if the user actually moves.
-    const currentBeaconStickinessDb = 3.5;
-
     final lockedId = _isInitialFixComplete ? null : currentBeacon?.id;
 
     // ------------------------------------------------------------
@@ -2342,9 +2833,9 @@ class NavigationController extends ChangeNotifier {
       ..sort(
         (a, b) {
           final aScore =
-              a.value + (a.key == lockedId ? currentBeaconStickinessDb : 0);
+              a.value + (a.key == lockedId ? _initialFixStickinessDb : 0);
           final bScore =
-              b.value + (b.key == lockedId ? currentBeaconStickinessDb : 0);
+              b.value + (b.key == lockedId ? _initialFixStickinessDb : 0);
 
           return bScore.compareTo(aScore);
         },
@@ -2353,28 +2844,7 @@ class NavigationController extends ChangeNotifier {
     final bestId = ranked.first.key;
     final bestAvg = ranked.first.value;
 
-    //TODO Balwinder
-    // final bestSamples = _initialFixRssiWindows[bestId];
-    //
-    // final bestName1 =
-    //     storeMap.beaconById(bestId)?.name ?? bestId;
-    //
-    // if (bestSamples != null && bestSamples.isNotEmpty) {
-    //   final bestVariability = _getSignalVariability(bestSamples);
-    //
-    //   if(bestVariability >   _initialFixStrongVarianceThresholdDb) {
-    //
-    //     _log(
-    //       'NAV## initial fix DEFER immediate (trend but erratic) — '
-    //           '$bestName1 strengthening '
-    //           'variance=${bestVariability.toStringAsFixed(2)}dB (threshold=${_initialFixStrongVarianceThresholdDb.toStringAsFixed(2)}dB)) ⚠️',
-    //     );
-    //
-    //   }
-    //     return null;
-    //   }
-    //
-    //
+
     final elapsed = DateTime.now().difference(
       _initialFixStartedAt!,
     );
@@ -2401,6 +2871,8 @@ class NavigationController extends ChangeNotifier {
     // ------------------------------------------------------------
 
     if (ranked.length == 1) {
+      _initialFixLeaderStreaks.clear();
+
       if (elapsed >= _initialFixMaxWait) {
         _log(
           'NAV## initial fix — single candidate '
@@ -2423,23 +2895,28 @@ class NavigationController extends ChangeNotifier {
 
     final margin = bestAvg - secondAvg;
 
-    // Update streak, but only if the margin is meaningful (>= 0.5dB).
-    // RSSI noise is ~0.1-0.3dB RMS, so 0.5dB is real signal difference.
-    // This blocks pure noise oscillations while allowing real beacon transitions.
-    const minMarginForStreak = 0.5;
-
-    // Decay by 2 (vs +1 to build) so a stale lock gives up faster once the
-    // real signal has already flipped, without lowering the bar to acquire one.
-    const streakDecayOnLoss = 2;
+    // Keep only bounded, recent evidence. Otherwise a beacon that led for a
+    // long time can retain an arbitrarily large score and keep winning the
+    // timeout fallback after another beacon becomes stronger.
+    final maxLeaderStreak = math.max(1, _initialFixLeaderStreakForAccept);
+    _initialFixLeaderStreaks.removeWhere(
+      (id, _) => !averages.containsKey(id),
+    );
 
     for (final id in averages.keys) {
-      final current = _initialFixLeaderStreaks[id] ?? 0;
+      final current =
+          (_initialFixLeaderStreaks[id] ?? 0).clamp(0, maxLeaderStreak).toInt();
 
-      if (id == bestId && margin >= minMarginForStreak) {
-        _initialFixLeaderStreaks[id] = current + 1;
-      } else if (id != bestId && current > 0) {
-        _initialFixLeaderStreaks[id] =
-            (current - streakDecayOnLoss).clamp(0, current);
+      if (id == bestId && margin >= _initialFixMinMarginForStreakDb) {
+        _initialFixLeaderStreaks[id] = math.min(current + 1, maxLeaderStreak);
+      } else if (current > 0) {
+        final decayed =
+            (current - _initialFixStreakDecayOnLoss).clamp(0, current).toInt();
+        if (decayed == 0) {
+          _initialFixLeaderStreaks.remove(id);
+        } else {
+          _initialFixLeaderStreaks[id] = decayed;
+        }
       }
     }
 
@@ -2533,7 +3010,7 @@ class NavigationController extends ChangeNotifier {
       // This prevents accepting Breakout at 1.3 dB when ChatGPT was 3+ dB stronger
       // seconds earlier, just because of RF convergence + brief trend flutter.
       // Equal TX power means real signal differences are 3.0+ dB, not noise-induced 1.3 dB.
-      if (margin >= 4.0) {
+      if (margin >= _initialFixTrendAcceptMarginDb) {
         // Trend detected, but verify the strengthening beacon's signal is stable
         // (not just trending up while still being erratic/multipath-prone)
         final bestSamples = _initialFixRssiWindows[bestId];
@@ -2690,7 +3167,7 @@ class NavigationController extends ChangeNotifier {
       return null;
     }
 
-    if (margin > 1.4 &&
+    if (margin > _initialFixTimeoutFallbackMarginDb &&
         (bestTrend == _InitialFixTrend.strengthening ||
             bestTrend == _InitialFixTrend.stable)) {
       _log(
@@ -2718,113 +3195,6 @@ class NavigationController extends ChangeNotifier {
     return storeMap.beaconById(bestId);
   }
 
-  // Beacon? _selectInitialFixCandidate(
-  //   Map<String, double> rssiByBleId,
-  //   Set<String>? eligibleBeaconIds,
-  // ) {
-  //   _initialFixStartedAt ??= DateTime.now();
-  //
-  //   for (final entry in rssiByBleId.entries) {
-  //     final beacon = storeMap.beaconByBleId(
-  //       entry.key,
-  //     );
-  //
-  //     if (beacon == null) {
-  //       continue;
-  //     }
-  //
-  //     if (eligibleBeaconIds != null && !eligibleBeaconIds.contains(beacon.id)) {
-  //       continue;
-  //     }
-  //
-  //     final window = _initialFixRssiWindows.putIfAbsent(
-  //       beacon.id,
-  //       () => [],
-  //     );
-  //
-  //     // Use smoothed RSSI where available.
-  //     final value = _smoothedRssi(beacon.id) ?? entry.value;
-  //
-  //     window.add(value);
-  //
-  //     if (window.length > _initialFixWindowSize) {
-  //       window.removeAt(0);
-  //     }
-  //   }
-  //
-  //   final averages = <String, double>{};
-  //
-  //   _initialFixRssiWindows.forEach(
-  //     (
-  //       beaconId,
-  //       samples,
-  //     ) {
-  //       if (eligibleBeaconIds != null &&
-  //           !eligibleBeaconIds.contains(beaconId)) {
-  //         return;
-  //       }
-  //
-  //       if (samples.length < _initialFixMinSamples) {
-  //         return;
-  //       }
-  //
-  //       averages[beaconId] = _average(samples);
-  //     },
-  //   );
-  //
-  //   if (averages.isEmpty) {
-  //     return null;
-  //   }
-  //
-  //   final ranked = averages.entries.toList()
-  //     ..sort(
-  //       (a, b) => b.value.compareTo(
-  //         a.value,
-  //       ),
-  //     );
-  //
-  //   final bestId = ranked.first.key;
-  //
-  //   final bestAvg = ranked.first.value;
-  //
-  //   final elapsed = DateTime.now().difference(
-  //     _initialFixStartedAt!,
-  //   );
-  //
-  //   if (ranked.length > 1) {
-  //     final margin = bestAvg - ranked[1].value;
-  //
-  //     if (margin < _initialFixMinMarginDb) {
-  //       if (elapsed < _initialFixMaxWait) {
-  //         _log(
-  //           'NAV## initial fix ambiguous — '
-  //           'top candidates: '
-  //           '${ranked.take(3).map(
-  //                 (e) => '${storeMap.beaconById(e.key)?.name ?? e.key}:'
-  //                     '${e.value.toStringAsFixed(1)}dB',
-  //               ).join(", ")} '
-  //           '— waiting for clearer signal '
-  //           '(${elapsed.inMilliseconds}ms elapsed)',
-  //         );
-  //
-  //         return null;
-  //       }
-  //
-  //       _log(
-  //         'NAV## initial fix timeout after '
-  //         '${elapsed.inSeconds}s — '
-  //         'committing to best average '
-  //         '(${storeMap.beaconById(bestId)?.name}, '
-  //         'margin only '
-  //         '${margin.toStringAsFixed(1)}dB)',
-  //       );
-  //     }
-  //   }
-  //
-  //   return storeMap.beaconById(
-  //     bestId,
-  //   );
-  // }
 
   // ---------------------------------------------------------------------------
   // P0: NAVIGATION HOP VALIDATION
@@ -3060,7 +3430,7 @@ class NavigationController extends ChangeNotifier {
     final candidateRssi =
         _smoothedRssi(candidate.id) ?? _rssiForBeacon(candidate, rssiByBleId);
 
-    if (currentRssi == null || candidateRssi == null) {
+    if (candidateRssi == null) {
       _log(
         'NAV### WAIT ${current.name} → ${candidate.name}: '
         'missing RSSI '
@@ -3069,6 +3439,48 @@ class NavigationController extends ChangeNotifier {
       );
 
       return false;
+    }
+
+    // PDR has already placed the user at the end of the immediate route
+    // segment. A live BLE observation of that next beacon is sufficient to
+    // hand off here; requiring another RSSI trend can strand the arrow at the
+    // waypoint when the signal is noisy or the anchor has faded.
+    final segmentLength = _segmentLengthMeters(current, next.position);
+    final segmentReached =
+        segmentLength > 0.0 && _segmentProgressMeters >= segmentLength - 0.01;
+
+    if (segmentReached) {
+      _log(
+        'NAV### SWITCH APPROVED '
+        '${current.name} → ${candidate.name} '
+        'reason=PDR reached segment endpoint with live BLE candidate '
+        'progress=${_segmentProgressMeters.toStringAsFixed(2)}m/'
+        '${segmentLength.toStringAsFixed(2)}m',
+      );
+
+      return _passesPhysicalSafetyGate(candidate, rssiByBleId);
+    }
+
+    // Once the anchor has disappeared from the scan, its old RSSI cannot be
+    // used for a crossover comparison. The route and physical-distance gates
+    // still protect this immediate hop from becoming a teleport.
+    if (currentRssi == null) {
+      final currentState = _currentBeaconState;
+      final anchorHasFaded = currentState != null &&
+          (currentState.hasPassedPeak ||
+              currentState.consecutiveWeakeningReadings >=
+                  _candidateWeakeningReadingsRequired);
+
+      if (!anchorHasFaded) {
+        return false;
+      }
+
+      _log(
+        'NAV### SWITCH APPROVED ${current.name} → ${candidate.name} '
+        'reason=current beacon no longer visible and candidate is reachable',
+      );
+
+      return _passesPhysicalSafetyGate(candidate, rssiByBleId);
     }
 
     // ------------------------------------------------------------
@@ -3176,7 +3588,7 @@ class NavigationController extends ChangeNotifier {
     // ------------------------------------------------------------
     final currentPassed = currentDroppedFromPeak && currentWeakening;
 
-    final nextBeaconDetected = candidateRssi != null;
+    const nextBeaconDetected = true;
 
     if (currentPassed && nextBeaconDetected && candidateIsCompetitive) {
       _log(
@@ -3184,7 +3596,7 @@ class NavigationController extends ChangeNotifier {
         '${current.name} → ${candidate.name} '
         'reason=current beacon passed + candidate competitive '
         'currentPeak='
-        '${currentState?.peakRssi?.toStringAsFixed(1) ?? "none"} '
+        '${currentState.peakRssi?.toStringAsFixed(1) ?? "none"} '
         'currentRSSI=${currentRssi.toStringAsFixed(1)} '
         'candidateRSSI=${candidateRssi.toStringAsFixed(1)} '
         'delta=${delta.toStringAsFixed(1)}dB '
@@ -3379,7 +3791,10 @@ class NavigationController extends ChangeNotifier {
     // NORMAL PHYSICAL REACHABILITY
     // -----------------------------------------------------------------------
 
-    final plausibleMeters = _metersSinceBeacon + _reachabilityToleranceMeters;
+    final velocityExtraMeters = _velocityBasedReachabilityAllowanceMeters;
+    final effectiveToleranceMeters =
+        _reachabilityToleranceMeters + velocityExtraMeters;
+    final plausibleMeters = _metersSinceBeacon + effectiveToleranceMeters;
 
     final reachable = walkingDistanceMeters <= plausibleMeters;
 
@@ -3391,8 +3806,9 @@ class NavigationController extends ChangeNotifier {
         'away via graph from ${anchor.name}, '
         '${_metersSinceBeacon.toStringAsFixed(1)}m '
         'walked so far '
-        '(tolerance '
-        '${_reachabilityToleranceMeters}m) '
+        '(baseTolerance=${_reachabilityToleranceMeters}m '
+        'velocityExtra=${velocityExtraMeters.toStringAsFixed(2)}m '
+        'speed=${_routeProgressEstimator.snapshot.velocityMps.toStringAsFixed(2)}m/s) '
         '→ REACHABLE',
       );
 
@@ -3405,9 +3821,10 @@ class NavigationController extends ChangeNotifier {
         'away via graph from ${anchor.name}, '
         '${_metersSinceBeacon.toStringAsFixed(1)}m '
         'walked so far '
-        '(tolerance '
-        '${_reachabilityToleranceMeters}m) '
-        '→ REACHABLE',
+        '(baseTolerance=${_reachabilityToleranceMeters}m '
+        'velocityExtra=${velocityExtraMeters.toStringAsFixed(2)}m '
+        'speed=${_routeProgressEstimator.snapshot.velocityMps.toStringAsFixed(2)}m/s) '
+        '→ NOT REACHABLE',
       );
     }
 
@@ -3500,11 +3917,11 @@ class NavigationController extends ChangeNotifier {
         '${_metersSinceBeacon.toStringAsFixed(1)}m '
         'tolerance=${_reachabilityToleranceMeters}m '
         'currentPeak='
-        '${currentPeak?.toStringAsFixed(1) ?? "none"} '
+        '${currentPeak.toStringAsFixed(1)} '
         'currentRSSI='
-        '${currentRssi?.toStringAsFixed(1) ?? "none"} '
+        '${currentRssi.toStringAsFixed(1)} '
         'candidateRSSI='
-        '${candidateRssi?.toStringAsFixed(1) ?? "none"} '
+        '${candidateRssi.toStringAsFixed(1)} '
         'currentDroppedFromPeak=$currentDroppedFromPeak '
         'currentWeakening=$currentWeakening '
         'candidateStrengthening=$candidateStrengthening '
@@ -4020,7 +4437,7 @@ class NavigationController extends ChangeNotifier {
 
     // Return standard deviation (square root of variance)
     // More interpretable: σ = 1.0 dB means "most readings are within ±1.0 dB of average"
-    return sqrt(variance);
+    return math.sqrt(variance);
   }
 
   // ---------------------------------------------------------------------------
@@ -4043,7 +4460,11 @@ class NavigationController extends ChangeNotifier {
     // Never hard-jump during a normal beacon confirmation.
     //
     // The visual marker will smoothly approach the new beacon.
+    _pdrTargetPosition = snap;
+    _bleTargetPosition = null;
     _targetPosition = snap;
+    _routeProgressEstimator.reset();
+    _lastPdrStepAt = null;
 
     _segmentProgressMeters = 0.0;
 
@@ -4064,12 +4485,13 @@ class NavigationController extends ChangeNotifier {
 
     // First-fix state has completed.
     _initialFixRssiWindows.clear();
+    _initialFixLastSeenAt.clear();
 
     _initialFixStartedAt = null;
 
-    // Halve rather than wipe — a beacon already trending toward leadership
-    // shouldn't have to re-earn all its evidence from zero after a switch.
-    _initialFixLeaderStreaks.updateAll((_, v) => v ~/ 2);
+    // A new beacon anchor starts a fresh selection cycle; do not carry
+    // leadership evidence across the switch.
+    _initialFixLeaderStreaks.clear();
 
     _isInitialFixComplete = false;
 
@@ -4081,8 +4503,11 @@ class NavigationController extends ChangeNotifier {
     // This prevents stale values from the previous segment influencing
     // the first candidate decision on the new segment.
     _rssiEma.clear();
+    _rssiHistory.clear();
 
-    if (drift > _maxBeaconCorrectionResetMeters) {
+    final driftMeters = drift * storeMap.metersPerUnit;
+
+    if (driftMeters > _maxBeaconCorrectionResetMeters) {
       // Genuine recovery case.
       //
       // If we are >8m away from the newly confirmed beacon, keeping the
@@ -4091,7 +4516,8 @@ class NavigationController extends ChangeNotifier {
 
       _log(
         'NAV## large beacon correction '
-        '${drift.toStringAsFixed(1)}m '
+        '${driftMeters.toStringAsFixed(1)}m '
+        '(${drift.toStringAsFixed(1)} map units) '
         '→ hard recovery reset',
       );
     }
@@ -4105,6 +4531,7 @@ class NavigationController extends ChangeNotifier {
     double distanceMeters,
   ) {
     if (distanceMeters <= 0.0) {
+      _log('PDR_STEP ignored distance=${distanceMeters.toStringAsFixed(3)}');
       return;
     }
 
@@ -4125,7 +4552,32 @@ class NavigationController extends ChangeNotifier {
 
     final startBeacon = currentBeacon;
 
+    _log(
+      'PDR_STEP received '
+      'distance=${distanceMeters.toStringAsFixed(2)} '
+      'current=${startBeacon?.name ?? "none"} '
+      'trend=$_nextBeaconTrend',
+    );
+    _logActive(
+      'PDR_STEP distance=${distanceMeters.toStringAsFixed(2)} '
+      'current=${startBeacon?.name ?? "none"} '
+      'metersSinceBeacon=${_metersSinceBeacon.toStringAsFixed(2)} '
+      'trend=$_nextBeaconTrend',
+    );
+
+    final now = DateTime.now();
+    final stepIntervalSeconds = _lastPdrStepAt == null
+        ? 0.0
+        : now.difference(_lastPdrStepAt!).inMicroseconds / 1000000.0;
+    _lastPdrStepAt = now;
+    final effectiveDelta = distanceMeters;
+    final velocityMps = stepIntervalSeconds > 0.0 && stepIntervalSeconds < 3.0
+        ? effectiveDelta / stepIntervalSeconds
+        : 0.0;
+    _routeProgressEstimator.updateVelocity(velocityMps);
+
     if (startBeacon == null) {
+      _log('PDR_STEP no current beacon; movement recorded but not projected');
       return;
     }
 
@@ -4134,6 +4586,10 @@ class NavigationController extends ChangeNotifier {
     );
 
     if (next == null) {
+      _log(
+        'PDR_STEP no next route beacon '
+        'current=${startBeacon.name}',
+      );
       return;
     }
 
@@ -4143,6 +4599,11 @@ class NavigationController extends ChangeNotifier {
     );
 
     if (segment <= 0.0) {
+      _log(
+        'PDR_STEP invalid segment length '
+        '${startBeacon.name} -> ${next.name} '
+        'length=${segment.toStringAsFixed(2)}',
+      );
       return;
     }
 
@@ -4156,22 +4617,28 @@ class NavigationController extends ChangeNotifier {
     // PDR tells us that the user is moving, but it does NOT tell us that
     // the user is moving toward the next beacon.
     //
-    // RSSI is therefore the authority for forward route progress.
+    // RSSI confirms beacon transitions, while PDR keeps the visual marker
+    // moving between confirmed beacons. An unknown trend should not freeze
+    // the marker; only an explicit away trend pauses forward projection.
     //
     // towardNext -> allow visual movement
-    // unknown     -> DO NOT move toward next beacon
-    // awayFromNext-> DO NOT move toward next beacon
+    // unknown     -> allow visual movement until RSSI provides direction
+    // awayFromNext-> pause forward projection
     // -------------------------------------------------------------------------
 
-    final effectiveDelta = switch (_nextBeaconTrend) {
-      _RssiTrend.towardNext => distanceMeters,
-      _RssiTrend.unknown => 0.0,
-      _RssiTrend.awayFromNext => 0.0,
-    };
-
+    // PDR remains the continuous visual motion source. An RSSI trend that
+    // points away is evidence for correcting or rejecting a beacon switch,
+    // not evidence that the user stopped walking. BLE progress correction
+    // runs separately and can pull the visual target back when appropriate.
     _segmentProgressMeters = (_segmentProgressMeters + effectiveDelta).clamp(
       0.0,
       segment,
+    );
+    _routeProgressEstimator.updatePdr(
+      deltaMeters: effectiveDelta,
+      segmentLengthMeters: segment,
+      velocityMps: velocityMps,
+      confidence: 0.7,
     );
 
     final forwardRatio = segment <= 0.0
@@ -4218,7 +4685,29 @@ class NavigationController extends ChangeNotifier {
       forwardRatio,
     );
 
-    _targetPosition = projected;
+    _pdrTargetPosition = projected;
+    _bleTargetPosition = null;
+    _targetPosition = _routePositionFusion.fuse(
+      pdrTarget: projected,
+    );
+
+    _log(
+      'PDR_STEP projected '
+      '${startBeacon.name} -> ${next.name} '
+      'progress=${_segmentProgressMeters.toStringAsFixed(2)}m/'
+      '${segment.toStringAsFixed(2)}m '
+      'ratio=${(forwardRatio * 100).toStringAsFixed(1)}% '
+      'effectiveDelta=${effectiveDelta.toStringAsFixed(2)} '
+      'target=$_targetPosition',
+    );
+    _logActive(
+      'PDR_PROGRESS ${startBeacon.name} -> ${next.name} '
+      'progress=${_segmentProgressMeters.toStringAsFixed(2)}m/'
+      '${segment.toStringAsFixed(2)}m '
+      'ratio=${(forwardRatio * 100).toStringAsFixed(1)}% '
+      'effectiveDelta=${effectiveDelta.toStringAsFixed(2)} '
+      'trend=$_nextBeaconTrend',
+    );
 
     liveUserPosition ??= projected;
 
@@ -4274,7 +4763,7 @@ class NavigationController extends ChangeNotifier {
     final dx = px - nearestX;
     final dy = py - nearestY;
 
-    final deviationMapUnits = sqrt(
+    final deviationMapUnits = math.sqrt(
       (dx * dx) + (dy * dy),
     );
 
@@ -4285,7 +4774,7 @@ class NavigationController extends ChangeNotifier {
 
     final onRoute = deviationMeters <= maxRouteDeviationMeters;
 
-    final segmentLengthMapUnits = sqrt(segmentLengthSquared);
+    final segmentLengthMapUnits = math.sqrt(segmentLengthSquared);
 
     final distanceAlongRouteMapUnits = clampedT * segmentLengthMapUnits;
 
@@ -4737,12 +5226,23 @@ class NavigationController extends ChangeNotifier {
         .join(' → ');
 
     currentPath = result.path;
+    _routePositioning.reset();
+    rawTrilateratedPosition = null;
+    routeConstrainedPosition = null;
 
     currentDistanceMeters = result.distanceMeters;
 
     status = start.id == end.id
         ? NavigationStatus.arrived
         : NavigationStatus.navigating;
+
+    _logActive(
+      'ROUTE_PATH start=${start.name} '
+      'destination=${end.name} '
+      'nodes=${currentPath.length} '
+      'distance=${currentDistanceMeters?.toStringAsFixed(1) ?? "none"}m '
+      'path=${currentPath.map((beacon) => beacon.name).join(" -> ")}',
+    );
 
     final next = currentPath
         .map(
@@ -4773,13 +5273,27 @@ class NavigationController extends ChangeNotifier {
   void _log(
     String message,
   ) {
+    final taggedMessage = '[NAV_MODE] #${++_navigationLogSequence} $message';
+
     debugPrint(
-      '[NAV] $message',
+      taggedMessage,
     );
 
     logger?.log(
-      message,
+      taggedMessage,
     );
+  }
+
+  void _logActive(String message) {
+    if (destinationBeacon == null) {
+      return;
+    }
+
+    final taggedMessage = '[NAV_ACTIVE] #${++_navigationLogSequence} '
+        'destination=${destinationBeacon!.name} $message';
+
+    debugPrint(taggedMessage);
+    logger?.log(taggedMessage);
   }
 
   // ---------------------------------------------------------------------------
