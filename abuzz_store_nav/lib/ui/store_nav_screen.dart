@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -5,15 +7,19 @@ import 'package:indoor_nav_engine/indoor_nav_engine.dart' show NavigationStatus;
 import 'package:webview_flutter/webview_flutter.dart';
 
 import '../abuzz/abuzz_config.dart';
+import '../analytics/visit_analytics.dart';
 import '../abuzz/abuzz_map_controller.dart';
 import '../abuzz/abuzz_poi.dart';
 import '../positioning/position_service.dart';
 import 'store_nav_widgets.dart';
 
 class StoreNavScreen extends StatefulWidget {
-  const StoreNavScreen({super.key, required this.config});
+  const StoreNavScreen({super.key, required this.config, this.recorder});
 
   final AbuzzConfig config;
+
+  /// Receives the shopper's position once a second for the insights screen.
+  final VisitRecorder? recorder;
 
   @override
   State<StoreNavScreen> createState() => _StoreNavScreenState();
@@ -30,6 +36,7 @@ class _StoreNavScreenState extends State<StoreNavScreen> {
   bool _usingStartNodeFallback = false;
   String? _status;
   double? _initialDistance;
+  Timer? _recordTimer;
 
   // Abuzz map units are centimetres; stores further away are not "nearby".
   static const _nearShopMaxUnits = 2500.0;
@@ -42,6 +49,10 @@ class _StoreNavScreenState extends State<StoreNavScreen> {
       ..load();
     _initPosition();
     _loadPois();
+    _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final live = _position?.controller.liveUserPosition;
+      if (live != null) widget.recorder?.record(live);
+    });
   }
 
   Future<void> _initPosition() async {
@@ -246,6 +257,7 @@ class _StoreNavScreenState extends State<StoreNavScreen> {
 
   @override
   void dispose() {
+    _recordTimer?.cancel();
     _map.removeListener(_onMapChanged);
     _map.dispose();
     _position?.controller.removeListener(_onPositionChanged);
